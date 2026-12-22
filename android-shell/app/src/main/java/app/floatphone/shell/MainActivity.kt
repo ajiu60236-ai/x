@@ -792,24 +792,101 @@ private const val SPEECH_SYNTHESIS_POLYFILL_JS = """
     var synth = window.speechSynthesis;
     if (!synth || typeof synth.getVoices !== 'function') return;
 
-    // ── 1. 补 voices 池（若系统没给 en-US）──
+    // 原生 TTS 桥：壳把系统装好的语音包列表暴露成 AndroidShell.ttsVoices()
+    // （见 ShellBridge.ttsVoices，2641 行）。返回 { ok, available, initializing,
+    // defaultLang, langs[], voices[{name,lang,quality}], count }。
+    // 荣耀/华为等 ROM 的 WebView 不给 speechSynthesis 桥接系统 TTS，getVoices()
+    // 返回空——但原生 TextToSpeech 能直接读到已安装的英语包。这里把原生真实
+    // 列表灌进 getVoices()，App 的「重新检测」就读得到真东西，不再只认一个
+    // 写死的 System EN 假语音。
+    function nativeTtsVoices(){
+      try {
+        var shell = window.AndroidShell;
+        if (shell && typeof shell.ttsVoices === 'function') {
+          var r = shell.ttsVoices();
+          var parsed = (typeof r === 'string') ? JSON.parse(r) : r;
+          if (parsed && parsed.ok && parsed.available && parsed.voices && parsed.voices.length) {
+            return parsed.voices; // [{name,lang,quality}]
+          }
+        }
+      } catch(e){}
+      return null;
+    }
+
+    // ── 1. 补 voices 池：优先灌原生真实语音；原生取不到才回落写死的 System EN ──
     var real = synth.getVoices() || [];
     var hasEn = real.some(function(v){ return v && v.lang && v.lang.toLowerCase().indexOf('en') === 0; });
     if (!hasEn) {
-      var fake = new SpeechSynthesisVoice('System EN', 'en-US', true);
-      fake.__floatFake = true;
+      var native = nativeTtsVoices();
+      var injected;
+      if (native && native.length) {
+        // 原生已装语音包：逐个映射成 SpeechSynthesisVoice，App 检测读得到真实 name/lang
+        injected = native.map(function(nv){
+          try {
+            var v = new SpeechSynthesisVoice(nv.name || 'System EN', nv.lang || 'en-US', true);
+            v.__floatNative = true;
+            v.__floatQuality = nv.quality;
+            return v;
+          } catch(e){ return new SpeechSynthesisVoice('System EN', 'en-US', true); }
+        });
+      } else {
+        // 原生引擎还在初始化或没语音包：先用假语音顶上，App 能检测到 en-US；
+        // 朗读兜底仍走 ttsSpeak，引擎 ready 后出声。
+        injected = [new SpeechSynthesisVoice('System EN', 'en-US', true)];
+        injected[0].__floatFake = true;
+      }
       var origGet = synth.getVoices.bind(synth);
       synth.getVoices = function(){
         var v = origGet() || [];
-        return v.some(function(x){ return x && x.lang === 'en-US'; }) ? v : v.concat([fake]);
+        if (v.some(function(x){ return x && x.lang && x.lang.toLowerCase().indexOf('en') === 0; })) return v;
+        // 每次调用重新问一次原生：引擎初始化是异步的，首次可能拿空，稍后再问就有了
+        var refreshed = nativeTtsVoices();
+        var pool = refreshed && refreshed.length
+          ? refreshed.map(function(nv){
+              try {
+                var y = new SpeechSynthesisVoice(nv.name || 'System EN', nv.lang || 'en-US', true);
+                y.__floatNative = true; return y;
+              } catch(e){ return new SpeechSynthesisVoice('System EN', 'en-US', true); }
+            })
+          : injected;
+        return v.concat(pool);
       };
       try { synth.dispatchEvent(new Event('voiceschanged')); } catch(e){}
     }
 
-    // ── 2. speak() 兜底：英语文本一律转原生 FloatTts，避免 Chromium 哑声 ──
+    // ── 2. speak() 兜底：文本走原生系统 TTS，避免 Chromium 哑声 ──
     // 关键：不依赖 utterance.voice。App 音色选"跟随系统默认"时 voice 为 undefined，
-    // 旧逻辑会漏兜底。这里按文本内容判英语（拉丁字母占比 >=70%），命中即走原生。
+    // 旧逻辑会漏兜底。这里两步判：
+    //   a) 语言匹配——utterance 声明的 lang 命中原生 ttsVoices() 的真实语言 → 走原生；
+    //   b) 内容兜底——英语文本（拉丁字母占比>=70%）即使没声明 lang 也走原生。
+    // 不再写死 'en-US'：优先用原生真实语音的 lang，引擎没报就回落 en-US。
     var origSpeak = synth.speak.bind(synth);
+    // 原生 TTS 支持的语言集合（小写 BCP47 前缀），从 ttsVoices() 现读；读不到就空集合。
+    function nativeTtsLangs(){
+      var native = nativeTtsVoices();
+      if (!native || !native.length) return [];
+      var set = {};
+      native.forEach(function(nv){
+        var l = (nv.lang || '').toLowerCase();
+        if (l) { set[l] = 1; var prefix = l.split(/[-_]/)[0]; if (prefix) set[prefix] = 1; }
+      });
+      return Object.keys(set);
+    }
+    function nativeLangFor(lang){
+      // 返回该 lang 对应的、原生 TTS 真实支持的语言标签；匹配不到返回 ''
+      var native = nativeTtsVoices();
+      if (!native || !lang) return '';
+      var target = lang.toLowerCase();
+      var prefix = target.split(/[-_]/)[0];
+      var exact = null, pref = null;
+      native.forEach(function(nv){
+        var l = (nv.lang || '').toLowerCase();
+        if (!l) return;
+        if (l === target) { exact = nv.lang; return; }
+        if (l.split(/[-_]/)[0] === prefix && !pref) pref = nv.lang;
+      });
+      return exact || pref || '';
+    }
     var nativeTts = function(text, lang){
       try {
         // secure bridge 把 ShellBridge 的方法封装到 window.AndroidShell（见
@@ -830,12 +907,29 @@ private const val SPEECH_SYNTHESIS_POLYFILL_JS = """
         var text = utterance && utterance.text;
         if (text) {
           var lang = (utterance.voice && utterance.voice.lang) || utterance.lang || '';
-          var isEnLang = lang.toLowerCase().indexOf('en') === 0;
           var isEnText = false;
           var letters = text.match(/[a-zA-Z]/g);
           var nonWs = text.replace(/\\s/g, '');
           if (nonWs.length >= 2 && letters && letters.length / nonWs.length >= 0.7) isEnText = true;
-          if ((isEnLang || isEnText) && nativeTts(text, isEnLang ? lang : 'en-US')) {
+          // 该走原生兜底的三种情况：
+          //   1) 声明的 lang 命中原生 TTS 真实语言；
+          //   2) 英语文本（哪怕没声明 lang）；
+          //   3) 当前系统默认语言本身就被原生 TTS 支持（如中文 App 在中文 ROM 上）。
+          var matchedNativeLang = nativeLangFor(lang);
+          var defaultNative = nativeLangFor('') || (function(){
+            try {
+              var shell = window.AndroidShell;
+              if (shell && typeof shell.ttsVoices === 'function') {
+                var p = shell.ttsVoices();
+                var parsed = (typeof p === 'string') ? JSON.parse(p) : p;
+                if (parsed && parsed.ok && parsed.available) return parsed.defaultLang || '';
+              }
+            } catch(e){}
+            return '';
+          })();
+          var shouldNative = !!(matchedNativeLang || isEnText || defaultNative);
+          var nativeLang = matchedNativeLang || (isEnText ? (defaultNative && defaultNative.toLowerCase().indexOf('en') === 0 ? defaultNative : 'en-US') : defaultNative);
+          if (shouldNative && nativeTts(text, nativeLang || 'en-US')) {
             // 原生接管了朗读：按字符数粗估时长，到点触发 onend 让 App 状态机复位
             var estMs = Math.max(400, Math.min(8000, Math.round(text.length * 80)));
             setTimeout(function(){
