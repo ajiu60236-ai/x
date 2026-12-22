@@ -34,6 +34,7 @@ import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import org.json.JSONObject
 import java.io.OutputStream
@@ -241,6 +242,10 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var nativeSpeechRecognizer: SpeechRecognizer? = null
     private var nativeSpeechGeneration = 0
+    /** 系统 TTS 引擎：给"设备语音"类 App（单词/朗读）朗读用，绕开 WebView 里
+     *  speechSynthesis 读不到系统 voices 的问题。懒初始化，onDestroy 释放。 */
+    private var nativeTts: TextToSpeech? = null
+    private var nativeTtsReady = false
     /** 角色工具播放手机本地音乐文件用的播放器；一次只放一首。 */
     private var localMusicPlayer: MediaPlayer? = null
     private var localMusicPath: String? = null
@@ -771,6 +776,81 @@ private fun shellOriginRule(): String? {
     val port = if (uri.port >= 0 && uri.port != defaultPort) ":${uri.port}" else ""
     return "$scheme://$host$port"
 }
+/**
+ * speechSynthesis polyfill：Android WebView 里 Chromium 的 speechSynthesis 默认不桥接
+ * 系统 TTS 引擎，getVoices() 常返回空，"设备语音"类 App（单词/朗读）因此永远"检测不到
+ * 语音包"。这段脚本在每次主文档加载完成后注入，做两件事：
+ *  1) 补 voices 池：往 speechSynthesis 里塞一个 en-US voice，App 的"重新检测"读得到；
+ *  2) speak() 兜底：若 Chromium 的 speak() 在 WebView 里不出声（部分 ROM 不桥接 TTS），
+ *     英语文本转手走原生 AndroidShell.ttsSpeak()（系统 TextToSpeech，用户已装英语包）。
+ *  注入必须晚于 secure bridge 的 document-start 脚本（window.AndroidShell 已封装好），
+ *  所以在 onPageFinished 里跑；只针对 trusted 站点，避免注入到任意跨源视频 iframe。
+ */
+private const val SPEECH_SYNTHESIS_POLYFILL_JS = """
+(function(){
+  try {
+    var synth = window.speechSynthesis;
+    if (!synth || typeof synth.getVoices !== 'function') return;
+
+    // ── 1. 补 voices 池（若系统没给 en-US）──
+    var real = synth.getVoices() || [];
+    var hasEn = real.some(function(v){ return v && v.lang && v.lang.toLowerCase().indexOf('en') === 0; });
+    if (!hasEn) {
+      var fake = new SpeechSynthesisVoice('System EN', 'en-US', true);
+      fake.__floatFake = true;
+      var origGet = synth.getVoices.bind(synth);
+      synth.getVoices = function(){
+        var v = origGet() || [];
+        return v.some(function(x){ return x && x.lang === 'en-US'; }) ? v : v.concat([fake]);
+      };
+      try { synth.dispatchEvent(new Event('voiceschanged')); } catch(e){}
+    }
+
+    // ── 2. speak() 兜底：英语文本一律转原生 FloatTts，避免 Chromium 哑声 ──
+    // 关键：不依赖 utterance.voice。App 音色选"跟随系统默认"时 voice 为 undefined，
+    // 旧逻辑会漏兜底。这里按文本内容判英语（拉丁字母占比 >=70%），命中即走原生。
+    var origSpeak = synth.speak.bind(synth);
+    var nativeTts = function(text, lang){
+      try {
+        // secure bridge 把 ShellBridge 的方法封装到 window.AndroidShell（见
+        // secureBridgeBootstrapScript 的 attach("AndroidShell","AndroidShellSecure")），
+        // invoke 返回的 result.value 已经是解析后的对象；个别内核可能仍是字符串。
+        // 两种都兼容，统一归一成对象再判 ok，避免对对象调 JSON.parse 抛异常。
+        var shell = window.AndroidShell;
+        if (shell && typeof shell.ttsSpeak === 'function') {
+          var r = shell.ttsSpeak(text, lang);
+          var parsed = (typeof r === 'string') ? JSON.parse(r) : r;
+          if (parsed && parsed.ok && !parsed.initializing) return true;
+        }
+      } catch(e){}
+      return false;
+    };
+    synth.speak = function(utterance){
+      try {
+        var text = utterance && utterance.text;
+        if (text) {
+          var lang = (utterance.voice && utterance.voice.lang) || utterance.lang || '';
+          var isEnLang = lang.toLowerCase().indexOf('en') === 0;
+          var isEnText = false;
+          var letters = text.match(/[a-zA-Z]/g);
+          var nonWs = text.replace(/\\s/g, '');
+          if (nonWs.length >= 2 && letters && letters.length / nonWs.length >= 0.7) isEnText = true;
+          if ((isEnLang || isEnText) && nativeTts(text, isEnLang ? lang : 'en-US')) {
+            // 原生接管了朗读：按字符数粗估时长，到点触发 onend 让 App 状态机复位
+            var estMs = Math.max(400, Math.min(8000, Math.round(text.length * 80)));
+            setTimeout(function(){
+              try { if (utterance.onend) utterance.onend({ type:'end' }); } catch(e){}
+            }, estMs);
+            return;
+          }
+        }
+      } catch(e){ /* 兜底失败回落 Chromium */ }
+      return origSpeak(utterance);
+    };
+  } catch(e) { /* 静默失败，不影响页面 */ }
+})();
+"""
+
 private fun secureBridgeBootstrapScript(): String {
     val nonceJson = org.json.JSONObject.quote(bridgeNonce)
     return """
@@ -1657,6 +1737,10 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                         .putBoolean("launch_in_progress", false)
                         .putLong("last_successful_page_at", System.currentTimeMillis())
                         .apply()
+                    // 补 speechSynthesis voices 池 + 英语朗读走原生 TTS 兜底。
+                    // 此时 secure bridge 的 document-start 脚本已跑过，window.AndroidShell
+                    // 已封装好，polyfill 里 shell.ttsSpeak 才拿得到。
+                    runCatching { view.evaluateJavascript(SPEECH_SYNTHESIS_POLYFILL_JS, null) }
                 }
             }
 
@@ -2373,6 +2457,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             runCatching { webView.destroy() }
         }
         runCatching { destroyNativeSpeech() }
+        runCatching { destroyNativeTts() }
         runCatching { sharedVideoExecutor.shutdownNow() }
         super.onDestroy()
     }
@@ -2395,6 +2480,13 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             runCatching { recognizer.cancel() }
             runCatching { recognizer.destroy() }
         }
+    }
+
+    /** 释放系统 TTS 引擎（Activity 销毁时调用）。 */
+    private fun destroyNativeTts() {
+        runCatching { nativeTts?.stop(); nativeTts?.shutdown() }
+        nativeTts = null
+        nativeTtsReady = false
     }
 
     private fun nativeSpeechError(code: String, message: String) {
@@ -2519,6 +2611,104 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
     inner class ShellBridge {
         @JavascriptInterface
         fun getVersion(): String = VERSION
+
+        // ── 系统 TTS：给"设备语音"类 App（单词/朗读）用 ──
+        // 背景：Android WebView 里 Chromium 的 speechSynthesis 默认不桥接系统 TTS 引擎，
+        // getVoices() 常返回空，"设备语音"类 App 因此永远"检测不到语音包"。这里直接
+        // 把系统 TextToSpeech 暴露给网页，App 调 AndroidShell.ttsSpeak() 就能走系统
+        // TTS 出声；ttsVoices() 返回系统装好的语音包，让 App 的"重新检测"读得到。
+        // 无需额外权限（TextToSpeech 是系统服务）。
+
+        /** 懒初始化系统 TTS 引擎；返回当前是否已就绪。非阻塞：引擎 ready 前调用
+         *  speak/voices 会如实返回 initializing 状态，网页侧自行重试。 */
+        private fun ensureNativeTts(): Boolean {
+            if (nativeTts != null) return nativeTtsReady
+            runCatching {
+                nativeTts = TextToSpeech(this@MainActivity) { status ->
+                    if (status == TextToSpeech.SUCCESS) {
+                        nativeTts?.setLanguage(java.util.Locale.getDefault())
+                        nativeTtsReady = true
+                    } else {
+                        nativeTtsReady = false
+                    }
+                }
+            }
+            return nativeTtsReady
+        }
+
+        /** 系统装好的 TTS 语音包/语言列表，JSON：{ ok, initializing, defaultLang, langs[], voices[{name,lang,quality}], count } */
+        @JavascriptInterface
+        fun ttsVoices(): String {
+            val ok = ensureNativeTts()
+            val engine = nativeTts
+            val sb = JSONObject()
+            sb.put("ok", true)
+            if (engine == null || !nativeTtsReady) {
+                sb.put("initializing", true)
+                sb.put("available", false)
+                sb.put("langs", JSONArray())
+                sb.put("voices", JSONArray())
+                sb.put("count", 0)
+                return sb.toString()
+            }
+            return try {
+                val voices = JSONArray()
+                for (v in engine.voices) {
+                    voices.put(JSONObject()
+                        .put("name", v.name)
+                        .put("lang", v.locale?.toString() ?: "")
+                        .put("quality", v.quality))
+                }
+                val langs = JSONArray()
+                engine.getInstalledLanguageEngines()?.forEach { langs.put(it.toString()) }
+                sb.put("initializing", false)
+                sb.put("available", true)
+                sb.put("defaultLang", engine.defaultLanguage?.toString() ?: "")
+                sb.put("langs", langs)
+                sb.put("voices", voices)
+                sb.put("count", engine.voices.size)
+                sb.toString()
+            } catch (e: Throwable) {
+                JSONObject().put("ok", false).put("reason", "query_failed: ${e.message}").toString()
+            }
+        }
+
+        /** 走系统 TTS 朗读。lang 形如 "en-US"，空则用默认语言。返回 { ok, utteranceId } 或 { ok, initializing } / { ok:false, reason }。 */
+        @JavascriptInterface
+        fun ttsSpeak(text: String, lang: String?): String {
+            if (text.isNullOrBlank()) return JSONObject().put("ok", false).put("reason", "empty_text").toString()
+            val ok = ensureNativeTts()
+            val engine = nativeTts
+            if (engine == null || !nativeTtsReady) {
+                return JSONObject().put("ok", true).put("initializing", true).put("reason", "tts_engine_initializing").toString()
+            }
+            return try {
+                val locale = if (lang.isNullOrBlank()) java.util.Locale.getDefault()
+                    else java.util.Locale.forLanguageTag(lang)
+                engine.setLanguage(locale)
+                val utteranceId = "float_tts_" + System.currentTimeMillis()
+                val res = engine.speak(text, TextToSpeech.QUEUE_FLUSH, HashMap<String, Any>(), utteranceId)
+                if (res == TextToSpeech.SUCCESS) {
+                    JSONObject().put("ok", true).put("utteranceId", utteranceId).toString()
+                } else {
+                    JSONObject().put("ok", false).put("reason", "speak_failed($res)").toString()
+                }
+            } catch (e: Throwable) {
+                JSONObject().put("ok", false).put("reason", "exception: ${e.message}").toString()
+            }
+        }
+
+        /** 停止当前系统 TTS 朗读。 */
+        @JavascriptInterface
+        fun ttsStop(): String {
+            val engine = nativeTts ?: return JSONObject().put("ok", false).put("reason", "no_engine").toString()
+            return try {
+                engine.stop()
+                JSONObject().put("ok", true).toString()
+            } catch (e: Throwable) {
+                JSONObject().put("ok", false).put("reason", "exception: ${e.message}").toString()
+            }
+        }
 
         /** 用户开启桌宠后，用原生前台服务托管系统级悬浮窗；不随 Activity/WebView 生命周期隐藏。 */
         @JavascriptInterface
